@@ -660,6 +660,91 @@ else
     fail "Default PATH does not prioritize /usr/bin:/bin:/usr/sbin:/sbin ($PATH)"
 fi
 
+# ------------------------------------------------------------------------------
+# 8. Wave 2 Reliability Regression Tests (Logging, Locking, Uninstall, Templates)
+# ------------------------------------------------------------------------------
+echo ""
+echo "--> 7. Wave 2 Reliability Regression Tests"
+
+# 8a. launchd context avoids double-logging when stdout is redirected to LOG_FILE
+: > "$LOG_FILE"
+(
+    WIREGUARD_AUTO_LAUNCHD=1 log "single-entry-check"
+) >> "$LOG_FILE"
+LOG_MATCH_COUNT=$(grep -c "single-entry-check" "$LOG_FILE" || echo 0)
+assert_eq "$LOG_MATCH_COUNT" "1" "log() writes exactly one line under launchd stdout redirection (no double logging)"
+
+# 8b. Copy-truncate log rotation preserves LOG_FILE inode and archives old contents to .1
+_test_file_inode() {
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        stat -f %i "$1"
+    else
+        stat -c %i "$1"
+    fi
+}
+: > "$LOG_FILE"
+rm -f "${LOG_FILE}.1"
+INODE_BEFORE=$(_test_file_inode "$LOG_FILE")
+printf '01234567890123456789012345678901234567890123456789\n' > "$LOG_FILE"
+(
+    MAX_LOG_BYTES=10 WIREGUARD_AUTO_LAUNCHD=1 log "post-rotation-entry"
+) >> "$LOG_FILE"
+INODE_AFTER=$(_test_file_inode "$LOG_FILE")
+assert_eq "$INODE_AFTER" "$INODE_BEFORE" "log() copy-truncate rotation preserves LOG_FILE inode for launchd fd"
+if [[ -f "${LOG_FILE}.1" ]] && grep -q "0123456789" "${LOG_FILE}.1" && grep -q "post-rotation-entry" "$LOG_FILE"; then
+    pass "log() rotates oversized log into .1 and writes new entry to live log"
+else
+    fail "log() rotation failed to archive previous entries or write new entry"
+fi
+
+# 8c. cmd_pause & cmd_disable acquire and cleanly release LOCK_DIR
+rm -rf "$LOCK_DIR" "$TEMP_DISABLE_FLAG" "$PERSIST_DISABLE_FLAG"
+cmd_pause >/dev/null
+if [[ -f "$TEMP_DISABLE_FLAG" && ! -d "$LOCK_DIR" ]]; then
+    pass "cmd_pause acquires and releases lock cleanly"
+else
+    fail "cmd_pause did not release lock or create pause flag"
+fi
+rm -f "$TEMP_DISABLE_FLAG"
+
+cmd_disable >/dev/null
+if [[ -f "$PERSIST_DISABLE_FLAG" && ! -d "$LOCK_DIR" ]]; then
+    pass "cmd_disable acquires and releases lock cleanly"
+else
+    fail "cmd_disable did not release lock or create disable flag"
+fi
+rm -f "$PERSIST_DISABLE_FLAG"
+
+# 8d. cmd_uninstall_daemon tears down active WireGuard tunnel managed by daemon
+printf 'utun3\n' > "${WG_RUN_DIR}/homevpn.name"
+write_state_file "homevpn" "utun3" "10.13.13.2"
+export PLIST_DEST="$SANDBOX/com.wireguard.autovpn.plist"
+export DAEMON_ROOT="$SANDBOX/daemon-root"
+export DAEMON_DIR="${DAEMON_ROOT}/bin"
+export DAEMON_BIN="${DAEMON_DIR}/wireguard-auto"
+cmd_uninstall_daemon >/dev/null
+if ! is_profile_active "homevpn" && [[ ! -f "$STATE_FILE" ]]; then
+    pass "cmd_uninstall_daemon tears down active WireGuard tunnel and clears state"
+else
+    fail "cmd_uninstall_daemon left active tunnel or state file behind"
+fi
+
+# 8e. Embedded autovpn.conf and plist templates match config/ files byte-for-byte
+EMBEDDED_CONF="$SANDBOX/embedded.conf"
+EMBEDDED_PLIST="$SANDBOX/embedded.plist"
+awk '/cat > "\$CONFIG_FILE" <<'\''EOF'\''/{flag=1;next} /^EOF$/ && flag{flag=0} flag' "$BIN_PATH" > "$EMBEDDED_CONF"
+awk '/cat > "\$PLIST_DEST" <<'\''EOF'\''/{flag=1;next} /^EOF$/ && flag{flag=0} flag' "$BIN_PATH" > "$EMBEDDED_PLIST"
+if cmp -s "$EMBEDDED_CONF" "${REPO_ROOT}/config/autovpn.conf.example"; then
+    pass "Embedded default autovpn.conf matches config/autovpn.conf.example byte-for-byte"
+else
+    fail "Embedded default autovpn.conf drifted from config/autovpn.conf.example"
+fi
+if cmp -s "$EMBEDDED_PLIST" "${REPO_ROOT}/config/com.wireguard.autovpn.plist"; then
+    pass "Embedded LaunchDaemon plist matches config/com.wireguard.autovpn.plist byte-for-byte"
+else
+    fail "Embedded LaunchDaemon plist drifted from config/com.wireguard.autovpn.plist"
+fi
+
 echo ""
 echo "============================================================"
 printf " Test Summary: %d passed, %d failed\n" "$PASS_COUNT" "$FAIL_COUNT"

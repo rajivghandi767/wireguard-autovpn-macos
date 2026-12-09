@@ -6,7 +6,20 @@
 set -o pipefail
 export PATH="/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin"
 
-VERSION="1.1.0"
+readonly VERSION="1.1.0"
+readonly DEFAULT_WG_INTERFACE="homevpn"
+readonly DEFAULT_WIFI_DEVICE="en0"
+readonly LOCK_MAX_ATTEMPTS=5
+readonly LOCK_STALE_SECONDS=45
+readonly NETWORK_READY_MAX_ATTEMPTS=8
+readonly CHECK_SETTLE_SLEEP_SECONDS=2
+readonly DEFAULT_MAX_LOG_BYTES=5242880
+
+readonly IFACE_NAME_REGEX='^[a-zA-Z0-9_-]{1,15}$'
+readonly UTUN_REGEX='^utun[0-9]+$'
+readonly IPV4_REGEX='^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'
+readonly MAC_REGEX='^([0-9a-fA-F]{1,2}):([0-9a-fA-F]{1,2}):([0-9a-fA-F]{1,2}):([0-9a-fA-F]{1,2}):([0-9a-fA-F]{1,2}):([0-9a-fA-F]{1,2})$'
+readonly HOSTNAME_REGEX='^[a-zA-Z0-9._-]+$'
 
 # Prefer Homebrew Bash 4+ if installed, while remaining compatible with macOS /bin/bash 3.2+
 if [[ "${BASH_VERSINFO[0]}" -lt 4 ]]; then
@@ -22,6 +35,7 @@ _resolve_trusted_env() {
     # Refuse test-only environment overrides whenever running as root (LaunchDaemon / sudo)
     if [[ "$effective_uid" -eq 0 ]]; then
         SKIP_ROOT_OWNERSHIP_CHECK=0
+        MAX_LOG_BYTES="$DEFAULT_MAX_LOG_BYTES"
         if [[ -x "/opt/homebrew/bin/wg-quick" || -x "/opt/homebrew/bin/brew" || -d "/opt/homebrew/etc/wireguard" ]]; then
             BREW_PREFIX="/opt/homebrew"
         else
@@ -29,6 +43,7 @@ _resolve_trusted_env() {
         fi
         WG_QUICK_BIN="${BREW_PREFIX}/bin/wg-quick"
     else
+        MAX_LOG_BYTES="${MAX_LOG_BYTES:-$DEFAULT_MAX_LOG_BYTES}"
         if [[ -z "${BREW_PREFIX:-}" ]]; then
             if [[ -x "/opt/homebrew/bin/wg-quick" || -x "/opt/homebrew/bin/brew" || -d "/opt/homebrew/etc/wireguard" ]]; then
                 BREW_PREFIX="/opt/homebrew"
@@ -59,7 +74,7 @@ PERSIST_DISABLE_FLAG="${PERSIST_DISABLE_FLAG:-${WG_DIR}/.disabled}"
 FULL_TUNNEL_FLAG="${FULL_TUNNEL_FLAG:-${RUN_DIR}/wireguard-auto.full}"
 STATE_FILE="${STATE_FILE:-${RUN_DIR}/wireguard-auto.state}"
 
-WG_INTERFACE="homevpn"
+WG_INTERFACE="$DEFAULT_WG_INTERFACE"
 WG_FULL_INTERFACE=""
 TRUSTED_SSIDS=()
 TRUSTED_GATEWAY_MACS=()
@@ -72,25 +87,58 @@ STATE_IP=""
 FULL_BOUND_SSID=""
 FULL_BOUND_MAC=""
 
+_is_launchd_context() {
+    [[ "${WIREGUARD_AUTO_LAUNCHD:-0}" == "1" || "${PPID:-0}" -eq 1 ]]
+}
+
+_file_size_bytes() {
+    local target="$1"
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        stat -f %z "$target" 2>/dev/null || echo 0
+    else
+        stat -c %s "$target" 2>/dev/null || echo 0
+    fi
+}
+
+_file_mtime_epoch() {
+    local target="$1"
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        stat -f %m "$target" 2>/dev/null || echo 0
+    else
+        stat -c %Y "$target" 2>/dev/null || echo 0
+    fi
+}
+
 log() {
     local msg
     msg="[$(date '+%Y-%m-%d %H:%M:%S')] $*"
-    printf '%s\n' "$msg"
-    if [[ -w "$LOG_FILE" || ( ! -e "$LOG_FILE" && $EUID -eq 0 ) ]]; then
-        # Rotate log file if it exceeds 5 MB (5242880 bytes)
-        if [[ -f "$LOG_FILE" && ! -L "$LOG_FILE" ]]; then
+    local wrote_file=0
+    if [[ ( -w "$LOG_FILE" || ( ! -e "$LOG_FILE" && $EUID -eq 0 ) ) && ! -L "$LOG_FILE" ]]; then
+        # Copy-truncate rotation preserves the open inode held by launchd StandardOutPath/StandardErrorPath
+        if [[ -f "$LOG_FILE" ]]; then
             local size
-            size=$(stat -f %z "$LOG_FILE" 2>/dev/null || echo 0)
-            if (( size > 5242880 )); then
-                mv -f "$LOG_FILE" "${LOG_FILE}.1" 2>/dev/null || true
+            size=$(_file_size_bytes "$LOG_FILE")
+            if (( size > MAX_LOG_BYTES )); then
+                if [[ ! -L "${LOG_FILE}.1" ]]; then
+                    if cp -f "$LOG_FILE" "${LOG_FILE}.1" 2>/dev/null; then
+                        : > "$LOG_FILE" 2>/dev/null || true
+                        if [[ $EUID -eq 0 ]]; then
+                            chmod 640 "${LOG_FILE}.1" "$LOG_FILE" 2>/dev/null || true
+                        fi
+                    fi
+                fi
             fi
         fi
-        if [[ ! -L "$LOG_FILE" ]]; then
-            printf '%s\n' "$msg" >> "$LOG_FILE" 2>/dev/null || true
+        if printf '%s\n' "$msg" >> "$LOG_FILE" 2>/dev/null; then
+            wrote_file=1
             if [[ $EUID -eq 0 ]]; then
                 chmod 640 "$LOG_FILE" 2>/dev/null || true
             fi
         fi
+    fi
+    # Avoid duplicate log entries when launchd already redirects stdout/stderr to LOG_FILE
+    if ! _is_launchd_context || (( wrote_file == 0 )); then
+        printf '%s\n' "$msg"
     fi
 }
 
@@ -122,7 +170,7 @@ parse_config() {
     local cfg="$1"
     verify_config_security "$cfg" || return 1
 
-    WG_INTERFACE="homevpn"
+    WG_INTERFACE="$DEFAULT_WG_INTERFACE"
     WG_FULL_INTERFACE=""
     TRUSTED_SSIDS=()
     TRUSTED_GATEWAY_MACS=()
@@ -172,12 +220,12 @@ parse_config() {
         fi
     done < "$cfg"
 
-    if [[ ! "$WG_INTERFACE" =~ ^[a-zA-Z0-9_-]{1,15}$ ]]; then
+    if [[ ! "$WG_INTERFACE" =~ $IFACE_NAME_REGEX ]]; then
         printf 'Security Error: Invalid WG_INTERFACE "%s" (must be 1-15 alphanumeric, dash, or underscore characters).\n' "$WG_INTERFACE" >&2
         return 1
     fi
     if [[ -n "$WG_FULL_INTERFACE" ]]; then
-        if [[ ! "$WG_FULL_INTERFACE" =~ ^[a-zA-Z0-9_-]{1,15}$ ]]; then
+        if [[ ! "$WG_FULL_INTERFACE" =~ $IFACE_NAME_REGEX ]]; then
             printf 'Security Error: Invalid WG_FULL_INTERFACE "%s" (must be 1-15 alphanumeric, dash, or underscore characters).\n' "$WG_FULL_INTERFACE" >&2
             return 1
         fi
@@ -234,7 +282,7 @@ _parse_array_line() {
 normalize_mac() {
     local raw="${1:-}"
     raw="${raw//-/:}"
-    if [[ ! "$raw" =~ ^([0-9a-fA-F]{1,2}):([0-9a-fA-F]{1,2}):([0-9a-fA-F]{1,2}):([0-9a-fA-F]{1,2}):([0-9a-fA-F]{1,2}):([0-9a-fA-F]{1,2})$ ]]; then
+    if [[ ! "$raw" =~ $MAC_REGEX ]]; then
         return 1
     fi
     printf '%02x:%02x:%02x:%02x:%02x:%02x\n' \
@@ -247,16 +295,16 @@ normalize_mac() {
 }
 
 acquire_lock() {
-    local attempts=5
+    local attempts="$LOCK_MAX_ATTEMPTS"
     while (( attempts > 0 )); do
         if mkdir "$LOCK_DIR" 2>/dev/null; then
             printf '%s\n' "$$" > "${LOCK_DIR}/pid" 2>/dev/null || true
             return 0
         fi
         local mtime now
-        mtime=$(stat -f %m "$LOCK_DIR" 2>/dev/null || echo 0)
+        mtime=$(_file_mtime_epoch "$LOCK_DIR")
         now=$(date +%s)
-        if (( now - mtime > 45 )); then
+        if (( now - mtime > LOCK_STALE_SECONDS )); then
             rm -f "${LOCK_DIR}/pid" 2>/dev/null || true
             rmdir "$LOCK_DIR" 2>/dev/null || true
             if mkdir "$LOCK_DIR" 2>/dev/null; then
@@ -282,7 +330,7 @@ get_full_interface() {
     else
         full_iface="${WG_INTERFACE}-full"
     fi
-    if [[ ! "$full_iface" =~ ^[a-zA-Z0-9_-]{1,15}$ ]]; then
+    if [[ ! "$full_iface" =~ $IFACE_NAME_REGEX ]]; then
         return 1
     fi
     if [[ "$full_iface" == "$WG_INTERFACE" ]]; then
@@ -293,7 +341,7 @@ get_full_interface() {
 
 interface_exists() {
     local iface="$1"
-    [[ "$iface" =~ ^utun[0-9]+$ ]] && ifconfig "$iface" &>/dev/null
+    [[ "$iface" =~ $UTUN_REGEX ]] && ifconfig "$iface" &>/dev/null
 }
 
 get_iface_ipv4() {
@@ -328,10 +376,10 @@ write_state_file() {
     if [[ $EUID -ne 0 && "${SKIP_ROOT_OWNERSHIP_CHECK:-0}" != "1" ]]; then
         return 0
     fi
-    if [[ ! "$profile" =~ ^[a-zA-Z0-9_-]{1,15}$ || ! "$iface" =~ ^utun[0-9]+$ ]]; then
+    if [[ ! "$profile" =~ $IFACE_NAME_REGEX || ! "$iface" =~ $UTUN_REGEX ]]; then
         return 1
     fi
-    if [[ -n "$ip" && ! "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    if [[ -n "$ip" && ! "$ip" =~ $IPV4_REGEX ]]; then
         ip=""
     fi
     if [[ -L "$STATE_FILE" ]]; then
@@ -427,7 +475,7 @@ get_profile_utun_from_name_file() {
     if [[ -f "$name_file" && ! -L "$name_file" && -r "$name_file" ]]; then
         local iface
         iface=$(head -n 1 "$name_file" 2>/dev/null)
-        if [[ "$iface" =~ ^utun[0-9]+$ ]]; then
+        if [[ "$iface" =~ $UTUN_REGEX ]]; then
             if interface_exists "$iface"; then
                 printf '%s\n' "$iface"
                 return 0
@@ -506,12 +554,12 @@ get_profile_utun() {
     if [[ -f "$conf_path" && -r "$conf_path" ]]; then
         local ip
         ip=$(sed -n 's/^[[:space:]]*Address[[:space:]]*=[[:space:]]*\([0-9.]*\).*/\1/p' "$conf_path" 2>/dev/null | head -n 1)
-        if [[ -n "$ip" && "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        if [[ -n "$ip" && "$ip" =~ $IPV4_REGEX ]]; then
             iface=$(ifconfig 2>/dev/null | awk -v target="$ip" '
                 /^[a-zA-Z0-9]+:/ { cur=$1; sub(/:$/, "", cur) }
                 $1 == "inet" && $2 == target { print cur; exit }
             ')
-            if [[ "$iface" =~ ^utun[0-9]+$ ]]; then
+            if [[ "$iface" =~ $UTUN_REGEX ]]; then
                 printf '%s\n' "$iface"
                 return 0
             fi
@@ -624,7 +672,7 @@ get_default_gateway_interface() {
 get_conflicting_vpn_interface() {
     local def_int
     def_int=$(get_default_gateway_interface)
-    if [[ ! "$def_int" =~ ^utun[0-9]+$ ]]; then
+    if [[ ! "$def_int" =~ $UTUN_REGEX ]]; then
         return 1
     fi
     local split_utun="" full_utun="" full_iface=""
@@ -650,7 +698,7 @@ detect_current_ssid() {
     SSID_REDACTED=0
     local wifi_dev
     wifi_dev=$(get_wifi_device)
-    wifi_dev="${wifi_dev:-en0}"
+    wifi_dev="${wifi_dev:-$DEFAULT_WIFI_DEVICE}"
 
     local output
     output=$(/usr/sbin/networksetup -getairportnetwork "$wifi_dev" 2>/dev/null | sed -E 's/^Current Wi-Fi Network: //')
@@ -679,7 +727,7 @@ detect_current_ssid() {
 get_gateway_mac() {
     local wifi_dev gw_ip
     wifi_dev=$(get_wifi_device)
-    wifi_dev="${wifi_dev:-en0}"
+    wifi_dev="${wifi_dev:-$DEFAULT_WIFI_DEVICE}"
 
     # Prefer physical Wi-Fi DHCP router IP so full-tunnel VPNs (NordVPN) do not mask the LAN gateway
     gw_ip=$(/usr/sbin/ipconfig getoption "$wifi_dev" router 2>/dev/null | head -n 1)
@@ -742,7 +790,7 @@ has_default_route() {
 
 wait_for_network_readiness() {
     local endpoint_host="$1"
-    local max_attempts=8
+    local max_attempts="$NETWORK_READY_MAX_ATTEMPTS"
     local attempt=1
 
     while (( attempt <= max_attempts )); do
@@ -751,10 +799,10 @@ wait_for_network_readiness() {
                 return 0
             fi
             # If Endpoint is already an IPv4 or IPv6 literal, skip DNS lookup
-            if [[ "$endpoint_host" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ || "$endpoint_host" == *:* ]]; then
+            if [[ "$endpoint_host" =~ $IPV4_REGEX || "$endpoint_host" == *:* ]]; then
                 return 0
             fi
-            if [[ "$endpoint_host" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+            if [[ "$endpoint_host" =~ $HOSTNAME_REGEX ]]; then
                 if dscacheutil -q host -a name "$endpoint_host" 2>/dev/null | grep -q "ip_address:"; then
                     return 0
                 fi
@@ -771,7 +819,7 @@ _cmd_check_locked() {
 
     if [[ "$skip_sleep" != "1" && "${SKIP_CHECK_SLEEP:-0}" != "1" ]]; then
         # Allow network / DHCP / VPN handshakes to settle
-        sleep 2
+        sleep "$CHECK_SETTLE_SLEEP_SECONDS"
     fi
 
     local current_ssid current_gw_mac
@@ -1030,6 +1078,13 @@ cmd_pause() {
         printf 'Elevating privileges to pause WireGuard auto-connect...\n'
         exec sudo "$0" pause
     fi
+    if ! acquire_lock; then
+        printf 'Error: Another instance of wireguard-auto is currently running. Please retry.\n' >&2
+        exit 1
+    fi
+    if [[ "${WIREGUARD_AUTO_SOURCE_ONLY:-0}" != "1" ]]; then
+        trap release_lock EXIT
+    fi
     if [[ -L "$TEMP_DISABLE_FLAG" ]]; then
         rm -f "$TEMP_DISABLE_FLAG"
     fi
@@ -1040,6 +1095,7 @@ cmd_pause() {
         printf 'WireGuard is already down.\n'
     fi
     printf "Run 'wireguard-auto resume' to re-enable auto-connect.\n"
+    release_lock
 }
 
 cmd_resume() {
@@ -1047,15 +1103,32 @@ cmd_resume() {
         printf 'Elevating privileges to resume WireGuard auto-connect...\n'
         exec sudo "$0" resume
     fi
+    if ! acquire_lock; then
+        printf 'Error: Another instance of wireguard-auto is currently running. Please retry.\n' >&2
+        exit 1
+    fi
+    if [[ "${WIREGUARD_AUTO_SOURCE_ONLY:-0}" != "1" ]]; then
+        trap release_lock EXIT
+    fi
     rm -f "$TEMP_DISABLE_FLAG" "$PERSIST_DISABLE_FLAG"
     printf 'WireGuard auto-connect resumed. Triggering network check...\n'
-    cmd_check
+    local rc=0
+    _cmd_check_locked 0 || rc=$?
+    release_lock
+    return "$rc"
 }
 
 cmd_disable() {
     if [[ $EUID -ne 0 && "${SKIP_ROOT_OWNERSHIP_CHECK:-0}" != "1" ]]; then
         printf 'Elevating privileges to disable WireGuard auto-connect...\n'
         exec sudo "$0" disable
+    fi
+    if ! acquire_lock; then
+        printf 'Error: Another instance of wireguard-auto is currently running. Please retry.\n' >&2
+        exit 1
+    fi
+    if [[ "${WIREGUARD_AUTO_SOURCE_ONLY:-0}" != "1" ]]; then
+        trap release_lock EXIT
     fi
     if [[ -L "$PERSIST_DISABLE_FLAG" ]]; then
         rm -f "$PERSIST_DISABLE_FLAG"
@@ -1067,6 +1140,7 @@ cmd_disable() {
     if ! teardown_active_profiles; then
         printf 'WireGuard is already down.\n'
     fi
+    release_lock
 }
 
 _reject_symlink() {
@@ -1227,6 +1301,8 @@ EOF
     <dict>
         <key>PATH</key>
         <string>/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin</string>
+        <key>WIREGUARD_AUTO_LAUNCHD</key>
+        <string>1</string>
     </dict>
 
     <key>StandardOutPath</key>
@@ -1253,7 +1329,7 @@ EOF
 }
 
 cmd_uninstall_daemon() {
-    if [[ $EUID -ne 0 ]]; then
+    if [[ $EUID -ne 0 && "${SKIP_ROOT_OWNERSHIP_CHECK:-0}" != "1" ]]; then
         printf 'Elevating privileges with sudo to uninstall LaunchDaemon...\n'
         exec sudo "$0" uninstall-daemon
     fi
@@ -1263,6 +1339,12 @@ cmd_uninstall_daemon() {
         launchctl bootout system "$PLIST_DEST" 2>/dev/null || launchctl unload -w "$PLIST_DEST" 2>/dev/null || true
         rm -f "$PLIST_DEST"
     fi
+
+    # Tear down any WireGuard tunnel currently managed by wireguard-auto before removing state
+    if [[ -f "$CONFIG_FILE" && ! -L "$CONFIG_FILE" ]]; then
+        parse_config "$CONFIG_FILE" 2>/dev/null || true
+    fi
+    teardown_active_profiles || true
 
     local cli_link="${BREW_PREFIX}/bin/wireguard-auto"
     if [[ -L "$cli_link" ]]; then
