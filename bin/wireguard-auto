@@ -6,7 +6,7 @@
 set -o pipefail
 export PATH="/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin"
 
-readonly VERSION="1.1.0"
+readonly VERSION="1.1.1"
 readonly DEFAULT_WG_INTERFACE="homevpn"
 readonly DEFAULT_WIFI_DEVICE="en0"
 readonly LOCK_MAX_ATTEMPTS=5
