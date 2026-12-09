@@ -79,7 +79,7 @@ else
 fi
 
 # ------------------------------------------------------------------------------
-# 2. Load Library Functions in Sandbox Mode
+# Load Library Functions in Sandbox Mode
 # ------------------------------------------------------------------------------
 export BREW_PREFIX="$SANDBOX/brew"
 export WG_DIR="$SANDBOX/etc/wireguard"
@@ -101,7 +101,7 @@ mkdir -p "$WG_DIR" "$RUN_DIR" "$WG_RUN_DIR" "$BREW_PREFIX/bin"
 WIREGUARD_AUTO_SOURCE_ONLY=1 source "$BIN_PATH"
 
 # ------------------------------------------------------------------------------
-# 3. Security Audit Tests (Injection, Traversal, Symlink, OPSEC)
+# 2. Security Audit Tests (Injection, Traversal, Symlink, OPSEC)
 # ------------------------------------------------------------------------------
 echo ""
 echo "--> 2. Security & Vulnerability Regression Tests"
@@ -150,7 +150,7 @@ else
 fi
 
 # ------------------------------------------------------------------------------
-# 4. M-Series & macOS Sonoma/Sequoia/Tahoe Compatibility Tests
+# 3. M-Series & macOS Sonoma/Sequoia/Tahoe Compatibility Tests
 # ------------------------------------------------------------------------------
 echo ""
 echo "--> 3. Apple Silicon (M-Series) & Modern macOS Compatibility Tests"
@@ -230,7 +230,7 @@ EOF
 assert_eq "$(get_endpoint_host)" "2001:db8::1" "get_endpoint_host extracts IPv6 endpoint"
 
 # ------------------------------------------------------------------------------
-# 5. Lock Concurrency & CLI Subcommands
+# 4. Lock Concurrency & CLI Subcommands
 # ------------------------------------------------------------------------------
 echo ""
 echo "--> 4. Concurrency Locking & CLI Subcommands"
@@ -275,7 +275,7 @@ fi
 rm -f "$PERSIST_DISABLE_FLAG"
 
 # ------------------------------------------------------------------------------
-# 6. Full-Tunnel Toggle, Auto-Reset on New Network & Non-Root Status Fix
+# 5. Full-Tunnel Toggle, Auto-Reset on New Network & Non-Root Status Fix
 # ------------------------------------------------------------------------------
 echo ""
 echo "--> 5. Full-Tunnel Toggle, Network-Bound Auto-Reset & Status Detection Tests"
@@ -362,7 +362,7 @@ Endpoint = 198.51.100.42:51820
 AllowedIPs = 0.0.0.0/0
 EOF
 
-# 6b. Network-bound full-tunnel auto-reset logic (Approach A)
+# Network-bound full-tunnel auto-reset logic
 write_full_mode_flag "Radisson_Guest" "20:7c:14:f4:50:35"
 
 if is_same_full_tunnel_network "Radisson_Guest" "20:7c:14:f4:50:35"; then
@@ -595,7 +595,7 @@ else
 fi
 
 # ------------------------------------------------------------------------------
-# 7. Wave 1 Hardening Regression Tests
+# 6. Wave 1 Hardening Regression Tests
 # ------------------------------------------------------------------------------
 echo ""
 echo "--> 6. Wave 1 Hardening Regression Tests (Parser, Redaction, Symlinks, Root Env)"
@@ -661,7 +661,7 @@ else
 fi
 
 # ------------------------------------------------------------------------------
-# 8. Wave 2 Reliability Regression Tests (Logging, Locking, Uninstall, Templates)
+# 7. Wave 2 Reliability Regression Tests (Logging, Locking, Uninstall, Templates)
 # ------------------------------------------------------------------------------
 echo ""
 echo "--> 7. Wave 2 Reliability Regression Tests"
