@@ -675,14 +675,21 @@ LOG_MATCH_COUNT=$(grep -c "single-entry-check" "$LOG_FILE" || echo 0)
 assert_eq "$LOG_MATCH_COUNT" "1" "log() writes exactly one line under launchd stdout redirection (no double logging)"
 
 # 8b. Copy-truncate log rotation preserves LOG_FILE inode and archives old contents to .1
+_test_file_inode() {
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        stat -f %i "$1"
+    else
+        stat -c %i "$1"
+    fi
+}
 : > "$LOG_FILE"
 rm -f "${LOG_FILE}.1"
-INODE_BEFORE=$(stat -f %i "$LOG_FILE" 2>/dev/null || stat -c %i "$LOG_FILE")
+INODE_BEFORE=$(_test_file_inode "$LOG_FILE")
 printf '01234567890123456789012345678901234567890123456789\n' > "$LOG_FILE"
 (
     MAX_LOG_BYTES=10 WIREGUARD_AUTO_LAUNCHD=1 log "post-rotation-entry"
 ) >> "$LOG_FILE"
-INODE_AFTER=$(stat -f %i "$LOG_FILE" 2>/dev/null || stat -c %i "$LOG_FILE")
+INODE_AFTER=$(_test_file_inode "$LOG_FILE")
 assert_eq "$INODE_AFTER" "$INODE_BEFORE" "log() copy-truncate rotation preserves LOG_FILE inode for launchd fd"
 if [[ -f "${LOG_FILE}.1" ]] && grep -q "0123456789" "${LOG_FILE}.1" && grep -q "post-rotation-entry" "$LOG_FILE"; then
     pass "log() rotates oversized log into .1 and writes new entry to live log"
