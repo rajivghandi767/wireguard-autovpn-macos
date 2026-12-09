@@ -474,7 +474,9 @@ MOCK_DEF_GW="en0"
 
 # shellcheck disable=SC2329
 detect_current_ssid() {
+    # shellcheck disable=SC2034
     CURRENT_SSID="$MOCK_SSID"
+    # shellcheck disable=SC2034
     SSID_REDACTED="$MOCK_SSID_REDACTED"
 }
 # shellcheck disable=SC2329
