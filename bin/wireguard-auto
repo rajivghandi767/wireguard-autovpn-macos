@@ -4,7 +4,7 @@
 # ==============================================================================
 
 set -o pipefail
-export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin"
+export PATH="/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin"
 
 VERSION="1.1.0"
 
@@ -17,18 +17,33 @@ if [[ "${BASH_VERSINFO[0]}" -lt 4 ]]; then
     done
 fi
 
-# Dynamically detect Homebrew prefix (Apple Silicon vs Intel) unless overridden
-if [[ -z "${BREW_PREFIX:-}" ]]; then
-    if [[ -x "/opt/homebrew/bin/wg-quick" || -x "/opt/homebrew/bin/brew" || -d "/opt/homebrew/etc/wireguard" ]]; then
-        BREW_PREFIX="/opt/homebrew"
+_resolve_trusted_env() {
+    local effective_uid="${1:-$EUID}"
+    # Refuse test-only environment overrides whenever running as root (LaunchDaemon / sudo)
+    if [[ "$effective_uid" -eq 0 ]]; then
+        SKIP_ROOT_OWNERSHIP_CHECK=0
+        if [[ -x "/opt/homebrew/bin/wg-quick" || -x "/opt/homebrew/bin/brew" || -d "/opt/homebrew/etc/wireguard" ]]; then
+            BREW_PREFIX="/opt/homebrew"
+        else
+            BREW_PREFIX="/usr/local"
+        fi
+        WG_QUICK_BIN="${BREW_PREFIX}/bin/wg-quick"
     else
-        BREW_PREFIX="/usr/local"
+        if [[ -z "${BREW_PREFIX:-}" ]]; then
+            if [[ -x "/opt/homebrew/bin/wg-quick" || -x "/opt/homebrew/bin/brew" || -d "/opt/homebrew/etc/wireguard" ]]; then
+                BREW_PREFIX="/opt/homebrew"
+            else
+                BREW_PREFIX="/usr/local"
+            fi
+        fi
+        WG_QUICK_BIN="${WG_QUICK_BIN:-${BREW_PREFIX}/bin/wg-quick}"
     fi
-fi
+}
+
+_resolve_trusted_env "$EUID"
 
 WG_DIR="${WG_DIR:-${BREW_PREFIX}/etc/wireguard}"
 CONFIG_FILE="${CONFIG_FILE:-${WG_DIR}/autovpn.conf}"
-WG_QUICK_BIN="${WG_QUICK_BIN:-${BREW_PREFIX}/bin/wg-quick}"
 
 DAEMON_ROOT="${DAEMON_ROOT:-/Library/Application Support/wireguard-auto}"
 DAEMON_DIR="${DAEMON_ROOT}/bin"
@@ -48,7 +63,9 @@ WG_INTERFACE="homevpn"
 WG_FULL_INTERFACE=""
 TRUSTED_SSIDS=()
 TRUSTED_GATEWAY_MACS=()
+CURRENT_SSID=""
 SSID_REDACTED=0
+ARRAY_CLOSED=0
 STATE_PROFILE=""
 STATE_IFACE=""
 STATE_IP=""
@@ -131,38 +148,26 @@ parse_config() {
                 WG_FULL_INTERFACE="${BASH_REMATCH[1]}"
             elif [[ "$line" =~ ^TRUSTED_SSIDS[[:space:]]*=[[:space:]]*\((.*)$ ]]; then
                 local rest="${BASH_REMATCH[1]}"
-                if [[ "$rest" == *")"* ]]; then
-                    rest="${rest%%\)*}"
-                    _extract_array_items "$rest" "TRUSTED_SSIDS"
-                else
-                    _extract_array_items "$rest" "TRUSTED_SSIDS"
+                _parse_array_line "$rest" "TRUSTED_SSIDS"
+                if (( ARRAY_CLOSED == 0 )); then
                     state="ssids"
                 fi
             elif [[ "$line" =~ ^TRUSTED_GATEWAY_MACS[[:space:]]*=[[:space:]]*\((.*)$ ]]; then
                 local rest="${BASH_REMATCH[1]}"
-                if [[ "$rest" == *")"* ]]; then
-                    rest="${rest%%\)*}"
-                    _extract_array_items "$rest" "TRUSTED_GATEWAY_MACS"
-                else
-                    _extract_array_items "$rest" "TRUSTED_GATEWAY_MACS"
+                _parse_array_line "$rest" "TRUSTED_GATEWAY_MACS"
+                if (( ARRAY_CLOSED == 0 )); then
                     state="macs"
                 fi
             fi
         elif [[ "$state" == "ssids" ]]; then
-            if [[ "$line" == *")"* ]]; then
-                local before="${line%%\)*}"
-                _extract_array_items "$before" "TRUSTED_SSIDS"
+            _parse_array_line "$line" "TRUSTED_SSIDS"
+            if (( ARRAY_CLOSED == 1 )); then
                 state="top"
-            else
-                _extract_array_items "$line" "TRUSTED_SSIDS"
             fi
         elif [[ "$state" == "macs" ]]; then
-            if [[ "$line" == *")"* ]]; then
-                local before="${line%%\)*}"
-                _extract_array_items "$before" "TRUSTED_GATEWAY_MACS"
+            _parse_array_line "$line" "TRUSTED_GATEWAY_MACS"
+            if (( ARRAY_CLOSED == 1 )); then
                 state="top"
-            else
-                _extract_array_items "$line" "TRUSTED_GATEWAY_MACS"
             fi
         fi
     done < "$cfg"
@@ -184,22 +189,44 @@ parse_config() {
     return 0
 }
 
-_extract_array_items() {
+# Quote-aware parser for declarative Bash array lines.
+# Handles ')' inside double-quoted SSIDs (e.g., "Home Wi-Fi (5G)") and ignores inline '#' comments.
+_parse_array_line() {
     local input="$1"
     local target_array="$2"
+    ARRAY_CLOSED=0
 
-    # Strip trailing inline comments outside quotes if line starts with #
-    [[ "$input" == \#* ]] && return 0
-
-    local remaining="$input"
-    while [[ "$remaining" =~ \"([^\"]+)\" ]]; do
-        local val="${BASH_REMATCH[1]}"
-        if [[ "$target_array" == "TRUSTED_SSIDS" ]]; then
-            TRUSTED_SSIDS+=("$val")
+    local in_quote=0
+    local token=""
+    local len="${#input}"
+    local i ch
+    for (( i = 0; i < len; i++ )); do
+        ch="${input:i:1}"
+        if (( in_quote == 1 )); then
+            if [[ "$ch" == '"' ]]; then
+                if [[ -n "$token" ]]; then
+                    if [[ "$target_array" == "TRUSTED_SSIDS" ]]; then
+                        TRUSTED_SSIDS+=("$token")
+                    else
+                        TRUSTED_GATEWAY_MACS+=("$token")
+                    fi
+                fi
+                token=""
+                in_quote=0
+            else
+                token+="$ch"
+            fi
         else
-            TRUSTED_GATEWAY_MACS+=("$val")
+            if [[ "$ch" == '#' ]]; then
+                break
+            elif [[ "$ch" == ')' ]]; then
+                ARRAY_CLOSED=1
+                break
+            elif [[ "$ch" == '"' ]]; then
+                in_quote=1
+                token=""
+            fi
         fi
-        remaining="${remaining#*\""${val}"\"}"
     done
 }
 
@@ -508,9 +535,12 @@ sync_state_file() {
     fi
 }
 
+# Note: On macOS, Homebrew bash/wireguard-tools (wg, wg-quick, wireguard-go) are part of
+# the trusted computing base for tunnel bring-up/teardown. Homebrew bin is scoped strictly
+# to wg-quick invocations rather than taking precedence over /usr/bin globally.
 bring_up_profile() {
     local profile="$1"
-    if "$WG_QUICK_BIN" up "$profile"; then
+    if PATH="${BREW_PREFIX}/bin:${BREW_PREFIX}/sbin:${PATH}" "$WG_QUICK_BIN" up "$profile"; then
         sync_state_file "$profile"
         return 0
     fi
@@ -520,7 +550,7 @@ bring_up_profile() {
 bring_down_profile() {
     local profile="$1"
     local rc=0
-    "$WG_QUICK_BIN" down "$profile" || rc=$?
+    PATH="${BREW_PREFIX}/bin:${BREW_PREFIX}/sbin:${PATH}" "$WG_QUICK_BIN" down "$profile" || rc=$?
     if read_state_file && [[ "$STATE_PROFILE" == "$profile" ]]; then
         clear_state_file
     fi
@@ -614,7 +644,9 @@ get_wifi_device() {
     /usr/sbin/networksetup -listallhardwareports 2>/dev/null | awk '/Wi-Fi|AirPort/{getline; print $2; exit}'
 }
 
-get_current_ssid() {
+# Non-subshell SSID detector so SSID_REDACTED persists in the caller's shell.
+detect_current_ssid() {
+    CURRENT_SSID=""
     SSID_REDACTED=0
     local wifi_dev
     wifi_dev=$(get_wifi_device)
@@ -641,7 +673,7 @@ get_current_ssid() {
             output="$ipcfg_ssid"
         fi
     fi
-    printf '%s\n' "$output"
+    CURRENT_SSID="$output"
 }
 
 get_gateway_mac() {
@@ -743,7 +775,8 @@ _cmd_check_locked() {
     fi
 
     local current_ssid current_gw_mac
-    current_ssid=$(get_current_ssid)
+    detect_current_ssid
+    current_ssid="$CURRENT_SSID"
     current_gw_mac=$(get_gateway_mac)
 
     if is_disabled; then
@@ -892,7 +925,8 @@ cmd_full() {
     fi
 
     local current_ssid current_gw_mac
-    current_ssid=$(get_current_ssid)
+    detect_current_ssid
+    current_ssid="$CURRENT_SSID"
     current_gw_mac=$(get_gateway_mac)
 
     if is_trusted_network "$current_ssid" "$current_gw_mac"; then
@@ -1035,6 +1069,15 @@ cmd_disable() {
     fi
 }
 
+_reject_symlink() {
+    local target="$1"
+    if [[ -L "$target" ]]; then
+        printf 'Security Error: Refusing to operate on symlink path: %s\n' "$target" >&2
+        return 1
+    fi
+    return 0
+}
+
 cmd_install_daemon() {
     if [[ $EUID -ne 0 ]]; then
         printf 'Elevating privileges with sudo to install LaunchDaemon...\n'
@@ -1052,6 +1095,11 @@ cmd_install_daemon() {
         fi
     done
 
+    local path_to_check
+    for path_to_check in "$DAEMON_ROOT" "$DAEMON_DIR" "$DAEMON_BIN" "$WG_DIR" "$CONFIG_FILE" "$PLIST_DEST"; do
+        _reject_symlink "$path_to_check" || exit 1
+    done
+
     mkdir -p "$WG_DIR" "${BREW_PREFIX}/bin" "$DAEMON_DIR"
 
     chown root:wheel "$DAEMON_ROOT" "$DAEMON_DIR"
@@ -1062,7 +1110,8 @@ cmd_install_daemon() {
     # Harden existing WireGuard tunnel configs (*.conf except autovpn.conf) to 0600 root:wheel
     local wg_conf
     for wg_conf in "$WG_DIR"/*.conf; do
-        [[ -e "$wg_conf" ]] || continue
+        [[ -e "$wg_conf" || -L "$wg_conf" ]] || continue
+        _reject_symlink "$wg_conf" || exit 1
         if [[ "$(basename "$wg_conf")" != "autovpn.conf" ]]; then
             chown root:wheel "$wg_conf"
             chmod 600 "$wg_conf"
@@ -1095,6 +1144,7 @@ cmd_install_daemon() {
     fi
 
     # Create default configuration if not present and lock down ownership to root:wheel
+    _reject_symlink "$CONFIG_FILE" || exit 1
     if [[ ! -f "$CONFIG_FILE" ]]; then
         printf '==> Creating default configuration at %s...\n' "$CONFIG_FILE"
         cat > "$CONFIG_FILE" <<'EOF'
@@ -1136,6 +1186,7 @@ EOF
     chmod 644 "$CONFIG_FILE"
 
     printf '==> Installing LaunchDaemon to %s...\n' "$PLIST_DEST"
+    _reject_symlink "$PLIST_DEST" || exit 1
     cat > "$PLIST_DEST" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -1175,7 +1226,7 @@ EOF
     <key>EnvironmentVariables</key>
     <dict>
         <key>PATH</key>
-        <string>/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <string>/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin</string>
     </dict>
 
     <key>StandardOutPath</key>
@@ -1238,7 +1289,8 @@ cmd_uninstall_daemon() {
 
 cmd_status() {
     local current_ssid
-    current_ssid=$(get_current_ssid)
+    detect_current_ssid
+    current_ssid="$CURRENT_SSID"
     local def_gw_int
     def_gw_int=$(get_default_gateway_interface)
     local gw_mac
