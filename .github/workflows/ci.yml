@@ -10,8 +10,8 @@ permissions:
   contents: read
 
 jobs:
-  lint-and-test:
-    name: ShellCheck & Automated Test Suite
+  shellcheck:
+    name: ShellCheck Static Analysis
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -19,6 +19,17 @@ jobs:
 
       - name: Run ShellCheck Static Analysis
         run: shellcheck bin/wireguard-auto install.sh uninstall.sh tests/test_wireguard_auto.sh
+
+  test-suite:
+    name: Automated Test Suite (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Execute Security & Unit Test Suite
         run: ./tests/test_wireguard_auto.sh
