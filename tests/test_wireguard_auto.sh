@@ -249,7 +249,7 @@ else
 fi
 
 # CLI version / pause / status / disable verification
-assert_eq "$("$BIN_PATH" --version)" "wireguard-auto v1.1.0" "CLI '--version' outputs expected semantic version"
+assert_eq "$("$BIN_PATH" --version)" "wireguard-auto v1.1.1" "CLI '--version' outputs expected semantic version"
 
 "$BIN_PATH" pause >/dev/null
 if [[ -f "$TEMP_DISABLE_FLAG" ]]; then
@@ -259,7 +259,7 @@ else
 fi
 
 STATUS_OUT="$("$BIN_PATH" status)"
-if [[ "$STATUS_OUT" == *"PAUSED"* && "$STATUS_OUT" == *"unifi_vpn"* && "$STATUS_OUT" == *"v1.1.0"* && "$STATUS_OUT" == *"SPLIT (default)"* ]]; then
+if [[ "$STATUS_OUT" == *"PAUSED"* && "$STATUS_OUT" == *"unifi_vpn"* && "$STATUS_OUT" == *"v1.1.1"* && "$STATUS_OUT" == *"SPLIT (default)"* ]]; then
     pass "CLI 'status' reports version, PAUSED mode, split profile, and default tunnel mode"
 else
     fail "CLI 'status' output unexpected"

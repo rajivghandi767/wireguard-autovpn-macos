@@ -161,7 +161,7 @@ sudo ./install.sh
    ==============================================
             WireGuard Auto-VPN Status            
    ==============================================
-   Version             : v1.1.0
+   Version             : v1.1.1
    Homebrew Prefix     : /opt/homebrew
    Split Profile       : homevpn
    Full Profile        : homevpn-full (configured)
@@ -207,7 +207,7 @@ sudo ./install.sh
 ## 💻 CLI Usage
 
 ```text
-wireguard-auto v1.1.0
+wireguard-auto v1.1.1
 Usage: wireguard-auto [command]
 
 Commands:
