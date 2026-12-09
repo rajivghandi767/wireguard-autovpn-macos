@@ -135,8 +135,11 @@ Installing via the custom Homebrew Tap automatically pulls in `bash` and `wiregu
 
 ```bash
 brew install rajivghandi767/tap/wireguard-autovpn-macos
-sudo wireguard-auto install-daemon
+sudo "$(brew --prefix)/bin/wireguard-auto" install-daemon
 ```
+
+> [!NOTE]
+> Using `"$(brew --prefix)/bin/wireguard-auto"` avoids `sudo: wireguard-auto: command not found` on Apple Silicon Macs, where `sudo`'s default `secure_path` omits `/opt/homebrew/bin`.
 
 ### Option 2: Install from Source
 ```bash
@@ -196,7 +199,7 @@ sudo ./install.sh
 
 3. **Trigger an immediate evaluation:**
    ```bash
-   sudo wireguard-auto check
+   sudo "$(brew --prefix)/bin/wireguard-auto" check
    ```
 
 ---
@@ -270,7 +273,7 @@ To update to the latest release while preserving your existing `autovpn.conf` an
 ```bash
 # If installed via Homebrew Tap:
 brew update && brew upgrade wireguard-autovpn-macos
-sudo wireguard-auto install-daemon
+sudo "$(brew --prefix)/bin/wireguard-auto" install-daemon
 
 # If installed from source:
 git pull origin main && sudo ./install.sh
@@ -279,7 +282,7 @@ git pull origin main && sudo ./install.sh
 ### Uninstallation
 To cleanly unload the `launchd` daemon and remove the binary and CLI symlink while preserving your WireGuard `.conf` files:
 ```bash
-sudo wireguard-auto uninstall-daemon
+sudo "$(brew --prefix)/bin/wireguard-auto" uninstall-daemon
 # Optional (if installed via Homebrew):
 brew uninstall wireguard-autovpn-macos
 ```
