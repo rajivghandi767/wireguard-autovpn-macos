@@ -468,11 +468,15 @@ export MOCK_WG_LOG
 export WG_QUICK_BIN="$MOCK_WG_QUICK"
 
 MOCK_SSID="Radisson_Guest"
+MOCK_SSID_REDACTED=0
 MOCK_MAC="20:7c:14:f4:50:35"
 MOCK_DEF_GW="en0"
 
 # shellcheck disable=SC2329
-get_current_ssid() { printf '%s\n' "$MOCK_SSID"; }
+detect_current_ssid() {
+    CURRENT_SSID="$MOCK_SSID"
+    SSID_REDACTED="$MOCK_SSID_REDACTED"
+}
 # shellcheck disable=SC2329
 get_gateway_mac() { printf '%s\n' "$MOCK_MAC"; }
 # shellcheck disable=SC2329
@@ -586,6 +590,72 @@ if ! ( cmd_full >/dev/null 2>&1 ); then
     pass "cmd_full refuses activation while connected to trusted home Wi-Fi"
 else
     fail "cmd_full allowed activation on trusted home Wi-Fi"
+fi
+
+# ------------------------------------------------------------------------------
+# 7. Wave 1 Hardening Regression Tests
+# ------------------------------------------------------------------------------
+echo ""
+echo "--> 6. Wave 1 Hardening Regression Tests (Parser, Redaction, Symlinks, Root Env)"
+
+# 7a. Quote-aware array parser handles ')' inside SSIDs and ignores inline '#' comments
+cat > "$CONFIG_FILE" <<'EOF'
+WG_INTERFACE="homevpn"
+TRUSTED_SSIDS=(
+    "Home Wi-Fi (5G)" # ignore "EvilNet" and )
+    "Office (2.4G)" "Studio (Main)"
+    # "CommentedOut (SSID)"
+)
+TRUSTED_GATEWAY_MACS=("00:11:22:33:44:55") # ignore "ff:ff:ff:ff:ff:ff"
+EOF
+parse_config "$CONFIG_FILE"
+assert_eq "${#TRUSTED_SSIDS[@]}" "3" "Quote-aware parser extracts 3 SSIDs without comment pollution"
+assert_eq "${TRUSTED_SSIDS[0]}" "Home Wi-Fi (5G)" "Quote-aware parser preserves ')' inside quoted SSID"
+assert_eq "${TRUSTED_SSIDS[1]}" "Office (2.4G)" "Quote-aware parser parses multiple SSIDs with ')' on one line"
+assert_eq "${TRUSTED_SSIDS[2]}" "Studio (Main)" "Quote-aware parser extracts second SSID on same line"
+assert_eq "${#TRUSTED_GATEWAY_MACS[@]}" "1" "Quote-aware parser ignores quoted MAC inside inline comment"
+
+# 7b. Non-subshell SSID redaction propagates SSID_REDACTED to cmd_status and _cmd_check_locked
+MOCK_SSID=""
+MOCK_SSID_REDACTED=1
+REDACTED_STATUS="$(cmd_status)"
+if [[ "$REDACTED_STATUS" == *"<Redacted by macOS Privacy — use TRUSTED_GATEWAY_MACS>"* ]]; then
+    pass "cmd_status detects redacted SSID without losing SSID_REDACTED in a subshell"
+else
+    fail "cmd_status failed to surface redacted SSID state"
+fi
+MOCK_SSID_REDACTED=0
+
+# 7c. Symlink rejection helper blocks symlink paths before privileged chown/chmod/writes
+ln -sf "$CONFIG_FILE" "$SANDBOX/evil-link.conf"
+if ! _reject_symlink "$SANDBOX/evil-link.conf" 2>/dev/null; then
+    pass "_reject_symlink rejects symlinked targets"
+else
+    fail "_reject_symlink allowed symlinked target"
+fi
+if _reject_symlink "$CONFIG_FILE" 2>/dev/null; then
+    pass "_reject_symlink allows regular files"
+else
+    fail "_reject_symlink rejected regular file"
+fi
+
+# 7d. Root environment sanitizer clears SKIP_ROOT_OWNERSHIP_CHECK and WG_QUICK_BIN overrides
+if (
+    SKIP_ROOT_OWNERSHIP_CHECK=1
+    WG_QUICK_BIN="/tmp/attacker-wg-quick"
+    _resolve_trusted_env 0
+    [[ "$SKIP_ROOT_OWNERSHIP_CHECK" == "0" && "$WG_QUICK_BIN" == "${BREW_PREFIX}/bin/wg-quick" ]]
+); then
+    pass "_resolve_trusted_env refuses env overrides when effective UID is 0"
+else
+    fail "_resolve_trusted_env did not refuse root env overrides"
+fi
+
+# 7e. Default PATH puts Apple SIP system directories before Homebrew
+if [[ "$PATH" == /usr/bin:/bin:/usr/sbin:/sbin:* ]]; then
+    pass "Default PATH prioritizes SIP-protected system directories over Homebrew"
+else
+    fail "Default PATH does not prioritize /usr/bin:/bin:/usr/sbin:/sbin ($PATH)"
 fi
 
 echo ""
