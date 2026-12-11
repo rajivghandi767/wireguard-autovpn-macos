@@ -124,7 +124,7 @@ AllowedIPs = 0.0.0.0/0
 PersistentKeepalive = 25
 ```
 
-Lock down permissions (`sudo chown root:wheel <path> && sudo chmod 600 <path>`, or run `sudo wireguard-auto install-daemon`).
+Lock down permissions (`sudo chown root:wheel <path> && sudo chmod 600 <path>`, or run `sudo "$(brew --prefix)/bin/wireguard-auto" install-daemon`).
 
 ---
 
